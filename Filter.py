@@ -1,13 +1,14 @@
-from flask import Flask, jsonify, send_file, request
+from flask import Flask, jsonify, request
+from flask_cors import CORS
 import yfinance as yf
 import pandas as pd
-import os
+import time
 
 app = Flask(__name__)
+CORS(app)
 
 @app.route("/portfolio")
 def portfolio():
-    # Hämta tickers från query-param
     tickers_param = request.args.get("tickers", "")
     tickers = [t.strip().upper() for t in tickers_param.split(",") if t.strip()]
 
@@ -17,46 +18,68 @@ def portfolio():
     stocks = []
 
     for t in tickers:
+        print(f"Hämtar data för: {t}")
         try:
-            # Historiska priser (1 månad, 1 vecka interval)
-            df_hist = yf.download(t, period="1mo", interval="1wk", progress=False, threads=False, auto_adjust=False)
-            price = round(float(df_hist["Close"].iloc[-1]), 2) if not df_hist.empty else None
+            ticker_obj = yf.Ticker(t)
 
-            # Företagsinfo
-            info = yf.Ticker(t).info
-            name = info.get("shortName") or t
+            # Historiska priser
+            df = ticker_obj.history(period="1mo", interval="1d")
+            latest_price = round(float(df["Close"].iloc[-1]), 2) if not df.empty else None
+            ma20 = round(df["Close"].rolling(window=20).mean().iloc[-1], 2) if len(df) >= 20 else None
+            volatility = round(df["Close"].pct_change().std(), 4) if not df.empty else None
+
+            # Försök med fast_info (snabbare och stabilare)
+            info = {}
+            try:
+                info = ticker_obj.fast_info
+            except Exception:
+                pass
+
+            # Fallback till "info" om fast_info inte ger tillräckligt
+            if not info or "market_cap" not in info:
+                try:
+                    info = ticker_obj.info
+                except Exception:
+                    info = {}
 
             stocks.append({
                 "symbol": t,
-                "name": name,
-                "current_price_usd": price,
+                "name": info.get("shortName") or info.get("longName") or t,
+                "current_price_usd": latest_price or info.get("last_price"),
+                "ma20": ma20,
+                "volatility": volatility,
+                "beta": info.get("beta"),
+                "pe_ratio": info.get("trailingPE") or info.get("peRatio"),
+                "eps": info.get("trailingEps") or info.get("eps"),
+                "dividend_yield": info.get("dividendYield"),
+                "market_cap": info.get("marketCap") or info.get("market_cap"),
+                "sector": info.get("sector") or info.get("industry") or "Okänd",
                 "motivation": "",
                 "recommended_amount": None
             })
+
+            # Liten paus för att undvika rate limit
+            time.sleep(0.5)
+
         except Exception as e:
-            # Om något går fel, lägg till aktien med price=None
+            print(f"Fel för {t}: {e}")
             stocks.append({
                 "symbol": t,
                 "name": t,
                 "current_price_usd": None,
+                "ma20": None,
+                "volatility": None,
+                "beta": None,
+                "pe_ratio": None,
+                "eps": None,
+                "dividend_yield": None,
+                "market_cap": None,
+                "sector": None,
                 "motivation": "",
                 "recommended_amount": None
             })
 
-    # Skapa CSV
-    csv_file = "portfolio.csv"
-    df = pd.DataFrame(stocks)
-    df.to_csv(csv_file, index=False)
-
-    return jsonify({"stocks": stocks, "csv_download_url": "/download_csv"})
-
-@app.route("/download_csv")
-def download_csv():
-    csv_file = "portfolio.csv"
-    if os.path.exists(csv_file):
-        return send_file(csv_file, as_attachment=True)
-    else:
-        return jsonify({"error": "CSV-fil finns inte. Kör /portfolio först."})
+    return jsonify({"stocks": stocks})
 
 @app.route("/")
 def home():
